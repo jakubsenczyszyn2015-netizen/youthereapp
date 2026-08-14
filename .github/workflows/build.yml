@@ -70,7 +70,7 @@ jobs:
           path: dist/YouThere-mac.zip
 
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -80,11 +80,15 @@ jobs:
       - name: Install system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk libgirepository1.0-dev \
-            gir1.2-webkit2-4.1 libcairo2-dev pkg-config
+          sudo apt-get install -y python3-tk python3-dev pkg-config \
+            libgirepository1.0-dev libcairo2-dev gir1.2-gtk-3.0 \
+            gir1.2-webkit2-4.0
 
       - name: Install dependencies
-        run: pip install websocket-client pywebview pygobject pyinstaller
+        # pygobject 3.52+ needs girepository-2.0, which Ubuntu doesn't ship yet
+        run: |
+          pip install "pygobject<3.52"
+          pip install websocket-client pywebview pyinstaller
 
       - name: Build
         run: >
