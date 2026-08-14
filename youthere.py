@@ -11,7 +11,7 @@ Build: pyinstaller --onefile --noconsole --name YouThere --icon icon.ico \
 Needs: pip install websocket-client pywebview
 """
 
-import json, os, queue, secrets, sys, threading, time
+import json, multiprocessing, os, queue, secrets, sys, threading, time
 import urllib.error, urllib.request
 import tkinter as tk
 
@@ -161,21 +161,22 @@ class Overlay:
         self.root.after(80, self.pump)
 
 
-OVERLAY_STOP = threading.Event()
+def overlay_process(host, token, secure):
+    """Runs as its own process.
 
-
-def run_overlay():
-    root = tk.Tk()
-    Overlay(root)
-
-    def watch():
-        if OVERLAY_STOP.is_set():
-            root.destroy()
-            return
-        root.after(200, watch)
-
-    root.after(200, watch)
-    root.mainloop()
+    Tkinter and the webview toolkit each insist on owning the main thread of
+    whatever process they're in. That's fine on Windows but segfaults on Linux
+    and macOS, so the overlay gets a process of its own rather than a thread.
+    """
+    link = Link(host, token, secure=secure)
+    try:
+        root = tk.Tk()
+        Overlay(root)
+        root.mainloop()
+    except Exception:
+        pass                      # no display, no overlay - the app still works
+    finally:
+        link.stop()
 
 
 # ---------------------------------------------------------------- launcher
@@ -276,8 +277,12 @@ def main():
     local = host.startswith("localhost") or host.startswith("127.")
     scheme = "http" if local else "https"
 
-    link = Link(host, token, secure=not local)
-    threading.Thread(target=run_overlay, daemon=True).start()
+    overlay = multiprocessing.Process(
+        target=overlay_process, args=(host, token, not local), daemon=True)
+    try:
+        overlay.start()
+    except Exception:
+        overlay = None            # overlay is a bonus, never a blocker
 
     webview.create_window(
         window_title(),
@@ -287,10 +292,31 @@ def main():
     )
     try:
         webview.start()
+    except Exception as e:
+        fatal("Couldn't open the app window.\n\n" + str(e)[:200] +
+              "\n\nOn Linux this usually means WebKitGTK is missing:\n"
+              "sudo apt install gir1.2-webkit2-4.0")
     finally:
-        link.stop()
-        OVERLAY_STOP.set()
+        if overlay and overlay.is_alive():
+            overlay.terminate()
+
+
+def fatal(message):
+    """Show a problem in a window rather than dying silently."""
+    try:
+        win = tk.Tk()
+        win.title("YouThere?")
+        win.configure(bg=INK, padx=26, pady=22)
+        tk.Label(win, text="YOUTHERE?", bg=INK, fg=PAPER, font=("Impact", 22)).pack()
+        tk.Label(win, text=message, bg=INK, fg=DIM, font=("Consolas", 9),
+                 wraplength=380, justify="left").pack(pady=(10, 14))
+        tk.Button(win, text="Close", command=win.destroy, relief="flat",
+                  bg=PAPER, fg=INK, font=("Consolas", 10), padx=14, pady=6).pack()
+        win.mainloop()
+    except Exception:
+        print(message)
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()   # required for PyInstaller one-file builds
     main()
