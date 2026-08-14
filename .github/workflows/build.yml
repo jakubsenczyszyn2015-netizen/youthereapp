@@ -1,1 +1,98 @@
+name: Build YouThere
 
+# Runs on every push to main, and whenever you click "Run workflow" by hand.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install websocket-client pywebview pyinstaller
+
+      - name: Build
+        run: >
+          pyinstaller --onefile --noconsole --name YouThere
+          --icon icon.ico --add-data "icon.ico;."
+          --collect-all webview youthere.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YouThere-Windows
+          path: dist/YouThere.exe
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install websocket-client pywebview pyobjc pyinstaller
+
+      - name: Make a .icns from the png
+        run: |
+          mkdir icon.iconset
+          sips -z 16 16     icon.png --out icon.iconset/icon_16x16.png
+          sips -z 32 32     icon.png --out icon.iconset/icon_16x16@2x.png
+          sips -z 32 32     icon.png --out icon.iconset/icon_32x32.png
+          sips -z 64 64     icon.png --out icon.iconset/icon_32x32@2x.png
+          sips -z 128 128   icon.png --out icon.iconset/icon_128x128.png
+          sips -z 256 256   icon.png --out icon.iconset/icon_128x128@2x.png
+          sips -z 256 256   icon.png --out icon.iconset/icon_256x256.png
+          sips -z 512 512   icon.png --out icon.iconset/icon_256x256@2x.png
+          sips -z 512 512   icon.png --out icon.iconset/icon_512x512.png
+          cp icon.png icon.iconset/icon_512x512@2x.png
+          iconutil -c icns icon.iconset -o icon.icns
+
+      - name: Build
+        run: >
+          pyinstaller --onefile --windowed --name YouThere
+          --icon icon.icns --add-data "icon.ico:."
+          --collect-all webview youthere.py
+
+      - name: Zip the .app
+        run: cd dist && zip -r YouThere-mac.zip YouThere.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YouThere-macOS
+          path: dist/YouThere-mac.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk libgirepository1.0-dev \
+            gir1.2-webkit2-4.1 libcairo2-dev pkg-config
+
+      - name: Install dependencies
+        run: pip install websocket-client pywebview pygobject pyinstaller
+
+      - name: Build
+        run: >
+          pyinstaller --onefile --name YouThere
+          --add-data "icon.ico:."
+          --collect-all webview youthere.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YouThere-Linux
+          path: dist/YouThere
