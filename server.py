@@ -19,11 +19,16 @@ import uvicorn
 
 PORT = int(os.environ.get("PORT", 8000))   # hosts set PORT themselves
 
-VERSION = "0.6"
+VERSION = "0.7"
 
 # Newest first. Add a tuple when you ship something; the app picks it up on
 # its own, since everyone loads the UI from this server.
 CHANGELOG = [
+    ("0.7", "Voices and a race", [
+        "Live voice chat - deafen finally does something",
+        "Race everyone: whole party, winner takes the pot",
+        "Fixed the room layout squashing chat off the screen",
+    ]),
     ("0.6", "Everyone on one server", [
         "Parties are shared between everyone now, wherever they are",
         "Refresh button and a live party list",
@@ -83,6 +88,7 @@ REFLEX_COOLDOWN = 8.0
 DUEL_PRIZE = 40
 TTT_PRIZE = 60
 TTT_DRAW = 20
+RACE_PRIZE = 15             # per person in the party, winner takes the lot
 
 # ---------------------------------------------------------------- state
 
@@ -122,6 +128,7 @@ class Party:
         self.name = name
         self.host = host
         self.members: List[str] = []
+        self.race: Optional[dict] = None
         self.salt = secrets.token_hex(8)
         self.pw = hash_pw(password, self.salt) if password else ""
         self.locked = bool(password)
@@ -397,6 +404,55 @@ async def ws_endpoint(ws: WebSocket):
                     "type": "banner", "from": me.name, "text": body, "poke": is_poke,
                 })
                 await push_roster(me.party)
+
+            # ---- WebRTC signalling: the server only passes notes ---------
+            elif kind == "rtc":
+                peer = members.get(str(msg.get("to", "")))
+                if not peer or peer.party != me.party:
+                    continue
+                await send_to(peer, {"type": "rtc", "from": me.id,
+                                     "data": msg.get("data")})
+
+            # ---- party race: everyone at once ---------------------------
+            elif kind == "race_start":
+                party = parties.get(me.party)
+                if not party or len(party.members) < 2:
+                    await send_to(me, {"type": "error", "text": "Need someone to race."})
+                    continue
+                if party.race:
+                    await send_to(me, {"type": "error", "text": "Race already starting."})
+                    continue
+
+                party.race = {"at": None, "done": False,
+                              "pot": RACE_PRIZE * len(party.members)}
+                await broadcast(me.party, {"type": "race_wait", "who": me.name})
+
+                async def flag(code=me.party, wait=1.6 + secrets.randbelow(3200) / 1000):
+                    await asyncio.sleep(wait)
+                    p = parties.get(code)
+                    if not p or not p.race:
+                        return
+                    p.race["at"] = time.monotonic()
+                    await broadcast(code, {"type": "race_go"})
+
+                asyncio.create_task(flag())
+
+            elif kind == "race_hit":
+                party = parties.get(me.party)
+                if not party or not party.race or party.race["done"]:
+                    continue
+                race = party.race
+                if race["at"] is None:                      # went before the flag
+                    await send_to(me, {"type": "system", "text": "Too early - you're out."})
+                    continue
+
+                race["done"] = True
+                ms = int((time.monotonic() - race["at"]) * 1000)
+                pot = race["pot"]
+                party.race = None
+                await award(me, pot, f"Won the race in {ms}ms")
+                await broadcast(me.party, {"type": "race_over",
+                                           "winner": me.name, "ms": ms, "pot": pot})
 
             # ---- plain chat (free, stays in the panel) -----------------
             elif kind == "chat":
@@ -803,11 +859,11 @@ CLIENT_HTML = r"""<!doctype html>
   label.check input{width:auto;accent-color:var(--shout)}
 
   /* ---------- room ---------- */
-  #room{padding:0;display:grid;grid-template-columns:250px 1fr}
-  @media(max-width:760px){#room{grid-template-columns:1fr;grid-template-rows:auto 1fr}}
+  #s-room{padding:0;display:grid;grid-template-columns:270px 1fr;height:100%}
+  @media(max-width:760px){#s-room{grid-template-columns:1fr;grid-template-rows:auto 1fr}}
 
   aside{background:var(--panel);border-right:1px solid var(--line);padding:18px;
-    overflow-y:auto;display:flex;flex-direction:column;gap:6px}
+    overflow-y:auto;display:flex;flex-direction:column;gap:6px;min-height:0}
   .eyebrow{font-size:10px;letter-spacing:.2em;color:var(--dim);margin:16px 0 8px}
   .partyname{font-size:20px;line-height:1.1;margin:0}
   .code{color:var(--dim);font-size:12px;letter-spacing:.12em}
@@ -829,7 +885,7 @@ CLIENT_HTML = r"""<!doctype html>
   aside select+select{margin-top:6px}
 
   main{position:relative;display:flex;flex-direction:column;justify-content:flex-end;
-    padding:22px;gap:14px;overflow:hidden}
+    padding:22px;gap:12px;overflow:hidden;min-height:0}
 
   /* ---------- the rail ---------- */
   #rail{position:absolute;top:16px;right:16px;width:min(340px,74vw);z-index:20;
@@ -869,7 +925,124 @@ CLIENT_HTML = r"""<!doctype html>
   #prompt.on .q{transform:none}
   .prow{display:flex;gap:10px;justify-content:center}
 
-  /* ---------- chat ---------- */
+  /* ---------- race (everyone) ---------- */
+$("#gRace").onclick = () => send({ type: "race_start" });
+
+function raceWait(who) {
+  stageMode = "race";
+  openStage("Race", who + " started a race - wait for green");
+  $("#light").className = "show wait";
+  $("#light").textContent = "wait...";
+}
+function raceGo() {
+  if (stageMode !== "race") return;
+  $("#light").className = "show go";
+  $("#light").textContent = "NOW";
+}
+function raceOver(m) {
+  $("#light").className = "";
+  stageMode = null;
+  $("#stageMsg").textContent = m.winner + " took it in " + m.ms + "ms  (+" + m.pot + ")";
+  setTimeout(() => { if (!stageMode) closeStage(); }, 2600);
+}
+
+/* ---------- live voice: mesh WebRTC ---------- */
+const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+const peers = {};          // peer id -> { pc, audio }
+
+function voiceState() {
+  const n = Object.keys(peers).length;
+  $("#voiceState").textContent =
+    !mediaStream ? "voice off - no mic"
+    : deafened ? "deafened"
+    : n ? "voice on - " + n + " connected"
+    : "voice on - waiting for others";
+}
+
+function makePeer(id, initiator) {
+  if (peers[id]) return peers[id];
+  const pc = new RTCPeerConnection(ICE);
+  const audio = new Audio();
+  audio.autoplay = true;
+  peers[id] = { pc, audio };
+
+  if (mediaStream) mediaStream.getAudioTracks().forEach(t => pc.addTrack(t, mediaStream));
+
+  pc.onicecandidate = e => {
+    if (e.candidate) send({ type: "rtc", to: id, data: { ice: e.candidate } });
+  };
+  pc.ontrack = e => {
+    audio.srcObject = e.streams[0];
+    audio.muted = deafened;
+    applySink(audio);
+    audio.play().catch(() => {});
+    voiceState();
+  };
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed", "disconnected"].includes(pc.connectionState)) dropPeer(id);
+  };
+
+  if (initiator) {
+    pc.onnegotiationneeded = async () => {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        send({ type: "rtc", to: id, data: { sdp: pc.localDescription } });
+      } catch (e) {}
+    };
+  }
+  return peers[id];
+}
+
+async function onSignal(m) {
+  const id = m.from, d = m.data || {};
+  const p = makePeer(id, false);
+  try {
+    if (d.sdp) {
+      await p.pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+      if (d.sdp.type === "offer") {
+        const answer = await p.pc.createAnswer();
+        await p.pc.setLocalDescription(answer);
+        send({ type: "rtc", to: id, data: { sdp: p.pc.localDescription } });
+      }
+    } else if (d.ice) {
+      await p.pc.addIceCandidate(new RTCIceCandidate(d.ice));
+    }
+  } catch (e) {}
+}
+
+function dropPeer(id) {
+  const p = peers[id];
+  if (!p) return;
+  try { p.pc.close(); } catch (e) {}
+  try { p.audio.srcObject = null; } catch (e) {}
+  delete peers[id];
+  voiceState();
+}
+
+function dropAllPeers() {
+  Object.keys(peers).forEach(dropPeer);
+}
+
+// whoever has the lower id makes the offer, so two people never both call
+function syncPeers(list) {
+  if (!mediaStream) return;
+  const ids = list.map(p => p.id).filter(id => id !== me.id);
+  ids.forEach(id => {
+    if (!peers[id] && me.id < id) makePeer(id, true);
+  });
+  Object.keys(peers).forEach(id => { if (!ids.includes(id)) dropPeer(id); });
+  voiceState();
+}
+
+async function applySink(el) {
+  const spk = $("#spk");
+  if (el.setSinkId && !spk.disabled && spk.value) {
+    try { await el.setSinkId(spk.value); } catch (e) {}
+  }
+}
+
+/* ---------- chat ---------- */
   #chat{flex:1;overflow-y:auto;display:flex;flex-direction:column;
     justify-content:flex-end;gap:2px;padding-right:6px}
   .line{animation:rise .24s var(--ease) both;word-break:break-word}
@@ -969,9 +1142,11 @@ CLIENT_HTML = r"""<!doctype html>
 
     <div class="eyebrow">EARN POINTS</div>
     <button class="ghost" id="gReflex">Reflex test</button>
+    <button class="ghost" id="gRace" style="margin-top:6px">Race everyone</button>
     <div class="hintline">Click a name above to challenge them</div>
 
     <div class="eyebrow">YOUR AUDIO</div>
+    <div class="hintline" id="voiceState" style="margin:0 0 8px">voice off</div>
     <select id="mic" title="Microphone"></select>
     <select id="spk" title="Output"></select>
     <div id="meter"><i></i></div>
@@ -1131,6 +1306,10 @@ function handle(m) {
     case "system": log(m.text); break;
     case "error": toast(m.text); break;
     case "chat": line(m.text, m.from, m.id === me.id); break;
+    case "rtc": onSignal(m); break;
+    case "race_wait": raceWait(m.who); break;
+    case "race_go": raceGo(); break;
+    case "race_over": raceOver(m); break;
     case "invite": queue.push(m); nextPrompt(); break;
     case "reflex_wait": reflexWait(); break;
     case "reflex_go": reflexGo(); break;
@@ -1278,12 +1457,14 @@ function submitModal() {
 
 /* ---------- 3. room ---------- */
 $("#leave").onclick = () => {
+  dropAllPeers();
   if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
   audioReady = false;
   send({ type: "leave" });
 };
 
 function drawRoster(list, host) {
+  syncPeers(list);
   const box = $("#roster");
   box.innerHTML = "";
   list.forEach((p, i) => {
@@ -1348,6 +1529,7 @@ async function setupAudio() {
   }
   audioReady = true;
   mediaStream.getAudioTracks().forEach(t => t.enabled = !muted);
+  voiceState();
   await listDevices();
   navigator.mediaDevices.ondevicechange = listDevices;
   meter();
@@ -1364,6 +1546,7 @@ async function listDevices() {
     spk.disabled = true;
   } else {
     fill(spk, outs, "Output");
+    spk.onchange = () => Object.values(peers).forEach(p => applySink(p.audio));
   }
 }
 
@@ -1384,7 +1567,13 @@ async function swapMic() {
   mediaStream = await navigator.mediaDevices.getUserMedia({
     audio: { deviceId: { exact: $("#mic").value } }
   });
-  mediaStream.getAudioTracks().forEach(t => t.enabled = !muted);
+  const track = mediaStream.getAudioTracks()[0];
+  track.enabled = !muted;
+  // hand the new track to everyone already connected, no reconnect needed
+  Object.values(peers).forEach(p => {
+    const sender = p.pc.getSenders().find(s => s.track && s.track.kind === "audio");
+    if (sender) sender.replaceTrack(track).catch(() => {});
+  });
   meter();
 }
 
@@ -1418,6 +1607,8 @@ function setState(m, d) {
   deafened = d;
   muted = d ? true : m;
   if (mediaStream) mediaStream.getAudioTracks().forEach(t => t.enabled = !muted);
+  Object.values(peers).forEach(p => { p.audio.muted = deafened; });
+  voiceState();
   $("#mute").classList.toggle("on", muted);
   $("#deaf").classList.toggle("on", deafened);
   $("#mute").textContent = muted ? "Muted" : "Mute";
@@ -1480,6 +1671,123 @@ async function play(b64) {
     try { await a.setSinkId(spk.value); } catch (e) {}
   }
   a.play();
+}
+
+/* ---------- race (everyone) ---------- */
+$("#gRace").onclick = () => send({ type: "race_start" });
+
+function raceWait(who) {
+  stageMode = "race";
+  openStage("Race", who + " started a race - wait for green");
+  $("#light").className = "show wait";
+  $("#light").textContent = "wait...";
+}
+function raceGo() {
+  if (stageMode !== "race") return;
+  $("#light").className = "show go";
+  $("#light").textContent = "NOW";
+}
+function raceOver(m) {
+  $("#light").className = "";
+  stageMode = null;
+  $("#stageMsg").textContent = m.winner + " took it in " + m.ms + "ms  (+" + m.pot + ")";
+  setTimeout(() => { if (!stageMode) closeStage(); }, 2600);
+}
+
+/* ---------- live voice: mesh WebRTC ---------- */
+const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+const peers = {};          // peer id -> { pc, audio }
+
+function voiceState() {
+  const n = Object.keys(peers).length;
+  $("#voiceState").textContent =
+    !mediaStream ? "voice off - no mic"
+    : deafened ? "deafened"
+    : n ? "voice on - " + n + " connected"
+    : "voice on - waiting for others";
+}
+
+function makePeer(id, initiator) {
+  if (peers[id]) return peers[id];
+  const pc = new RTCPeerConnection(ICE);
+  const audio = new Audio();
+  audio.autoplay = true;
+  peers[id] = { pc, audio };
+
+  if (mediaStream) mediaStream.getAudioTracks().forEach(t => pc.addTrack(t, mediaStream));
+
+  pc.onicecandidate = e => {
+    if (e.candidate) send({ type: "rtc", to: id, data: { ice: e.candidate } });
+  };
+  pc.ontrack = e => {
+    audio.srcObject = e.streams[0];
+    audio.muted = deafened;
+    applySink(audio);
+    audio.play().catch(() => {});
+    voiceState();
+  };
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed", "disconnected"].includes(pc.connectionState)) dropPeer(id);
+  };
+
+  if (initiator) {
+    pc.onnegotiationneeded = async () => {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        send({ type: "rtc", to: id, data: { sdp: pc.localDescription } });
+      } catch (e) {}
+    };
+  }
+  return peers[id];
+}
+
+async function onSignal(m) {
+  const id = m.from, d = m.data || {};
+  const p = makePeer(id, false);
+  try {
+    if (d.sdp) {
+      await p.pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+      if (d.sdp.type === "offer") {
+        const answer = await p.pc.createAnswer();
+        await p.pc.setLocalDescription(answer);
+        send({ type: "rtc", to: id, data: { sdp: p.pc.localDescription } });
+      }
+    } else if (d.ice) {
+      await p.pc.addIceCandidate(new RTCIceCandidate(d.ice));
+    }
+  } catch (e) {}
+}
+
+function dropPeer(id) {
+  const p = peers[id];
+  if (!p) return;
+  try { p.pc.close(); } catch (e) {}
+  try { p.audio.srcObject = null; } catch (e) {}
+  delete peers[id];
+  voiceState();
+}
+
+function dropAllPeers() {
+  Object.keys(peers).forEach(dropPeer);
+}
+
+// whoever has the lower id makes the offer, so two people never both call
+function syncPeers(list) {
+  if (!mediaStream) return;
+  const ids = list.map(p => p.id).filter(id => id !== me.id);
+  ids.forEach(id => {
+    if (!peers[id] && me.id < id) makePeer(id, true);
+  });
+  Object.keys(peers).forEach(id => { if (!ids.includes(id)) dropPeer(id); });
+  voiceState();
+}
+
+async function applySink(el) {
+  const spk = $("#spk");
+  if (el.setSinkId && !spk.disabled && spk.value) {
+    try { await el.setSinkId(spk.value); } catch (e) {}
+  }
 }
 
 /* ---------- chat ---------- */
